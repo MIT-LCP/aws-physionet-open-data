@@ -1,241 +1,182 @@
-import pandas as pd
+"""
+Generate Registry of Open Data on AWS metadata for the PhysioNet open datasets.
+
+Lists the datasets in the physionet-open S3 bucket, looks up their latest
+published version with a single PhysioNet API call, and writes one YAML file
+per dataset to the datasets folder. Datasets that can't be described are
+skipped rather than stopping the run, and a Markdown report lists them along
+with any names that were shortened to fit the registry.
+"""
+import html
+import os
+import re
+
+import boto3
 import requests
 import yaml
-import re, os
-import zipfile
-import boto3
 from botocore import UNSIGNED
 from botocore.config import Config
-import html
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-# Reviewed titles that fit the registry Name limit.
-NAME_OVERRIDES = {'eeg-eye-gaze-for-fls-tasks': 'Integration of EEG and Eye-Gaze Datasets for Performance Evaluation in '
-                               'Fundamentals of Laparoscopic Surgery (FLS) Tasks',
- 'heartcycle': 'HeartCycle: A comprehensive dataset of synchronized impedance cardiography and '
-               'echocardiography for hemodynamic predictions',
- 'icehg-ds': 'Induced Cesarean EHG DataSet (ICEHG DS): Electrohysterogram records of pregnancies ending in '
-             'induced and cesarean delivery',
- 'in-gauge-and-en-gage': "In-Gauge and En-Gage: Occupants' Behaviour, Engagement, Emotion, and Comfort "
-                         'Indoors with Heterogeneous Sensors and Wearables',
- 'senssmarttech': 'SensSmartTech database of cardiovascular signals synchronously recorded by ECG, PCG, PPG '
-                  'and accelerometer',
- 'vitaldb-arrhythmia': 'VitalDB Arrhythmia Database: Anesthesiologist-Validated Intraoperative Arrhythmia '
-                       'Dataset with Beat and Rhythm Labels'}
+BUCKET = 'physionet-open'
+API_URL = 'https://physionet.org/api/v1/projects/published/'
+USER_AGENT = 'aws-physionet-open-data metadata generator (https://github.com/MIT-LCP/aws-physionet-open-data)'
+REQUEST_TIMEOUT = 60
 
-csv_file = './physionet-open-s3-bucket-prefixes.csv'
-zip_file_path = 'datasets.zip'
+YAML_DIR = 'datasets'
+REPORT_PATH = 'metadata-report.md'
 
-# Directory to save YAML files
-yaml_dir = 'datasets'
-os.makedirs(yaml_dir, exist_ok=True)
+# Limits on Name in the registry schema
+MIN_NAME_LENGTH = 5
+MAX_NAME_LENGTH = 130
 
-
-def get_s3_open_bucket_prefixes(bucket_name):
-    """
-    List the prefixes (directories) in the S3 bucket using boto3 without credentials.
-
-    This function connects to an S3 bucket using anonymous access (no credentials) 
-    to retrieve the list of all directory prefixes (CommonPrefixes) in the bucket. 
-    The retrieved prefixes are stored in a pandas DataFrame.
-
-    Parameters:
-        bucket_name (str): The name of the S3 bucket to be accessed.
-
-    Returns:
-        DataFrame: A DataFrame containing the project slugs as a list of directory prefixes.
-    """
-    s3 = boto3.client('s3', config=Config(signature_version=UNSIGNED))  # No sign request
-    
-    prefixes = []
-    
-    # Continuation token for paginating through large result sets
-    continuation_token = None
-    
-    while True:
-        # List the objects in the bucket (with '/' as the delimiter)
-        if continuation_token:
-            result = s3.list_objects_v2(Bucket=bucket_name, Delimiter='/', ContinuationToken=continuation_token)
-        else:
-            result = s3.list_objects_v2(Bucket=bucket_name, Delimiter='/')
-        
-        # If there are CommonPrefixes, add the found prefixes to the list
-        if 'CommonPrefixes' in result:
-            for prefix in result['CommonPrefixes']:
-                prefixes.append(prefix['Prefix'])
-        
-        # Check if there are more results to be listed
-        if result.get('IsTruncated'):
-            continuation_token = result.get('NextContinuationToken')
-        else:
-            break
-
-    df = pd.DataFrame([prefix.strip('/') for prefix in prefixes], columns=['project_slug'])
-    
-    return df
+# Reviewed titles that fit the registry Name limit. These names are already
+# published in the registry, so they are kept as they are.
+NAME_OVERRIDES = {
+    'eeg-eye-gaze-for-fls-tasks': (
+        'Integration of EEG and Eye-Gaze Datasets for Performance Evaluation in Fundamentals of '
+        'Laparoscopic Surgery (FLS) Tasks'
+    ),
+    'heartcycle': (
+        'HeartCycle: A comprehensive dataset of synchronized impedance cardiography and '
+        'echocardiography for hemodynamic predictions'
+    ),
+    'icehg-ds': (
+        'Induced Cesarean EHG DataSet (ICEHG DS): Electrohysterogram records of pregnancies '
+        'ending in induced and cesarean delivery'
+    ),
+    'in-gauge-and-en-gage': (
+        "In-Gauge and En-Gage: Occupants' Behaviour, Engagement, Emotion, and Comfort Indoors "
+        'with Heterogeneous Sensors and Wearables'
+    ),
+    'senssmarttech': (
+        'SensSmartTech database of cardiovascular signals synchronously recorded by ECG, PCG, PPG '
+        'and accelerometer'
+    ),
+    'vitaldb-arrhythmia': (
+        'VitalDB Arrhythmia Database: Anesthesiologist-Validated Intraoperative Arrhythmia '
+        'Dataset with Beat and Rhythm Labels'
+    ),
+}
 
 
-def export_s3_open_bucket_prefixes(df, csv_file):
-    """
-    Save the list of S3 bucket prefixes to a CSV file.
-
-    This function saves the DataFrame containing project slugs (directory prefixes) 
-    into a CSV file for later reference.
-
-    Parameters:
-        df (DataFrame): The DataFrame containing project slugs.
-        csv_file (str): The file path where the CSV will be saved.
-    """
-    df.to_csv(csv_file, index=False)
-    print(f"CSV file '{csv_file}' created successfully with {len(df)} project slugs.")
+def get_bucket_slugs(bucket_name):
+    """List the top-level prefixes (one per dataset) of the bucket, without credentials."""
+    s3 = boto3.client('s3', config=Config(signature_version=UNSIGNED))
+    paginator = s3.get_paginator('list_objects_v2')
+    slugs = []
+    for page in paginator.paginate(Bucket=bucket_name, Delimiter='/'):
+        slugs.extend(prefix['Prefix'].strip('/') for prefix in page.get('CommonPrefixes', []))
+    return slugs
 
 
-def fetch_project_latest_version(project_slug):
-    """
-    Fetch the latest version of the project from the PhysioNet API.
-
-    This function retrieves the latest version number of a project 
-    from the PhysioNet API using its project slug.
-
-    Parameters:
-        project_slug (str): The slug of the project (directory name in the bucket).
-
-    Returns:
-        str: The latest version number of the project, or None if not found.
-    """
-    url = f"https://physionet.org/api/v1/project/published/{project_slug}/"
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    response = requests.get(url, headers=headers)
-    
-    if response.status_code == 200:
-        data = response.json()
-        if isinstance(data, list) and len(data) > 0:
-            latest_version = data[-1]  # Take the latest version of the project
-            return latest_version['version']
-    return None
+def get_latest_projects():
+    """Return the latest published version of every PhysioNet project, by slug."""
+    session = requests.Session()
+    retries = Retry(total=5, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+    session.mount('https://', HTTPAdapter(max_retries=retries))
+    response = session.get(API_URL, headers={'User-Agent': USER_AGENT}, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return {project['slug']: project for project in response.json() if project.get('is_latest_version')}
 
 
 def clean_html(text):
-    text = re.sub(r'<[^>]+>', '', text or '')   # remove tags primeiro
-    text = html.unescape(text)                  # depois converte entidades
-    text = text.replace('\xa0', ' ').replace('\u2009', ' ')
+    text = re.sub(r'<[^>]+>', '', text or '')
+    text = html.unescape(text)
+    text = text.replace('\xa0', ' ').replace(' ', ' ')
     return re.sub(r'\s+', ' ', text).strip()
 
 
-def fetch_project_details(project_slug, project_latest_version):
+def shorten_name(name):
+    """Shorten a name to the registry limit by cutting at the last word boundary and appending '…'."""
+    if len(name) <= MAX_NAME_LENGTH:
+        return name
+    cut = name[:MAX_NAME_LENGTH - 1]
+    if name[len(cut)] != ' ' and ' ' in cut:
+        cut = cut[:cut.rfind(' ')]
+    return cut.rstrip(' ,;:-–') + '…'
+
+
+def build_metadata(slug, project):
     """
-    Fetch project details from the PhysioNet API.
-
-    This function retrieves the project details, including its name, description, 
-    license, and documentation link. It fetches this information using the project slug 
-    and the latest project version.
-
-    Parameters:
-        project_slug (str): The slug of the project (directory name in the bucket).
-        project_latest_version (str): The latest version number of the project.
-
-    Returns:
-        dict: A dictionary containing the project's name, description, license, and link.
+    Return (metadata, original title if the name was shortened, else None).
+    Raise ValueError if the dataset can't be described.
     """
-    url = f"https://physionet.org/api/v1/project/published/{project_slug}/{project_latest_version}/"
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    response = requests.get(url, headers=headers)
-    if response.status_code == 200:
-        data = response.json()
-        
-        if len(data) > 0:
-            return {
-                'name': clean_html(data['title']),
-                'description': clean_html(data['abstract']),
-                'license': data.get('license', {}).get('name', 'Open Data Commons Open Database License v1.0'),
-                'link': f"https://doi.org/{data.get('doi')}" if data.get('doi') else f"https://physionet.org/content/{project_slug}/"
+    license_name = (project.get('license') or {}).get('name')
+    if not license_name:
+        raise ValueError('no license in the API response')
+    title = clean_html(project.get('title'))
+    name = NAME_OVERRIDES.get(slug) or shorten_name(title)
+    if not MIN_NAME_LENGTH <= len(name) <= MAX_NAME_LENGTH:
+        raise ValueError(f'name has {len(name)} characters; expected {MIN_NAME_LENGTH}-{MAX_NAME_LENGTH}')
+    doi = project.get('version_doi')
+    link = f'https://doi.org/{doi}' if doi else f'https://physionet.org/content/{slug}/'
+    metadata = {
+        'Name': name,
+        'Description': clean_html(project.get('abstract')),
+        'Documentation': link,
+        'Contact': 'https://physionet.org/about/#contact_us',
+        'ManagedBy': '[PhysioNet](https://physionet.org/)',
+        'UpdateFrequency': 'Not updated',
+        'Tags': ['aws-pds', 'life sciences', 'health', 'medicine'],
+        'License': license_name,
+        'Resources': [
+            {
+                'Description': link,
+                'ARN': f'arn:aws:s3:::{BUCKET}/{slug}/',
+                'Region': 'us-east-1',
+                'Type': 'S3 Bucket'
             }
-    return None
+        ],
+        'ADXCategories': ['Healthcare & Life Sciences Data']
+    }
+    shortened_from = title if slug not in NAME_OVERRIDES and name != title else None
+    return metadata, shortened_from
 
 
-def create_yaml_files(df):
-    """
-    Loop over each project slug and create a YAML file.
-
-    For each project slug in the DataFrame, this function fetches the project details 
-    using the PhysioNet API and generates a corresponding YAML file containing 
-    metadata about the project.
-
-    Parameters:
-        df (DataFrame): The DataFrame containing project slugs.
-    """
-    missing = []
-    for index, row in df.iterrows():
-        project_slug = row['project_slug']
-        
-        # Fetch the latest version of the project
-        project_latest_version = fetch_project_latest_version(project_slug)
-        
-        # Fetch project details
-        project_info = fetch_project_details(project_slug, project_latest_version)
-
-        if project_info:
-            name = NAME_OVERRIDES.get(project_slug, project_info["name"])
-            if not 5 <= len(name) <= 130:
-                raise ValueError(f"{project_slug}: Name has {len(name)} characters; expected 5–130")
-            # Create YAML content
-            yaml_content = {
-                'Name': name,
-                'Description': project_info['description'],
-                'Documentation': project_info['link'],
-                'Contact': "https://physionet.org/about/#contact_us",
-                'ManagedBy': "[PhysioNet](https://physionet.org/)",
-                'UpdateFrequency': "Not updated",
-                'Tags': ['aws-pds', 'life sciences'],
-                'License': project_info['license'],
-                'Resources': [
-                    {
-                        'Description': project_info['link'],
-                        'ARN': f"arn:aws:s3:::physionet-open/{project_slug}/",
-                        'Region': "us-east-1",
-                        'Type': "S3 Bucket"
-                    }
-                ],
-                'ADXCategories': ['Healthcare & Life Sciences Data']
-            }
-
-            # Save the YAML file
-            yaml_file_path = os.path.join(yaml_dir, f"{project_slug}.yaml")
-            with open(yaml_file_path, 'w', encoding='utf-8') as yaml_file:
-                yaml.dump(yaml_content, yaml_file, default_flow_style=False, sort_keys=False, allow_unicode=True)
-        else:
-            missing.append(project_slug)
-            print(f"AVISO: sem metadados para '{project_slug}'")
-
-    if missing:
-        raise RuntimeError("Missing metadata for: " + ", ".join(missing))
-
-
-def create_zip_file():
-    """
-    Create a ZIP file containing all YAML files.
-
-    This function zips all the YAML files generated in the specified directory 
-    into a single ZIP file for easy distribution.
-
-    Parameters:
-        None
-    """
-    with zipfile.ZipFile(zip_file_path, 'w') as zipf:
-        for root, dirs, files in os.walk(yaml_dir):
-            for file in files:
-                zipf.write(os.path.join(root, file), arcname=file)
-
-    print(f"YAML files successfully generated and zipped in {zip_file_path}")
+def write_report(written, shortened, skipped):
+    """Write a Markdown summary of the run, used as the body of the generated pull request."""
+    lines = [f'Generated metadata for {written} datasets in the `{BUCKET}` bucket, validated with the AWS Open Data '
+             'Registry schema and `_scripts/test.sh`.']
+    if shortened:
+        lines += ['', f'### Names shortened to {MAX_NAME_LENGTH} characters ({len(shortened)})', '',
+                  'Please review these names:', '', '| Dataset | Original title | Registry name |', '|---|---|---|']
+        lines += [f'| `{slug}` | {title} | {name} |' for slug, title, name in shortened]
+    if skipped:
+        lines += ['', f'### Datasets skipped ({len(skipped)})', '', '| Dataset | Reason |', '|---|---|']
+        lines += [f'| `{slug}` | {reason} |' for slug, reason in skipped]
+    with open(REPORT_PATH, 'w', encoding='utf-8') as report:
+        report.write('\n'.join(lines) + '\n')
 
 
 def main():
-    # Generate metadata for the Open Data Program by retrieving the S3 bucket prefixes 
-    # and creating YAML files.
-    df_prefixes = get_s3_open_bucket_prefixes('physionet-open')
-    # export_s3_open_bucket_prefixes(df_prefixes, csv_file)
-    create_yaml_files(df_prefixes)
-    # create_zip_file()
+    os.makedirs(YAML_DIR, exist_ok=True)
+    projects = get_latest_projects()
+    written, shortened, skipped = 0, [], []
+    for slug in get_bucket_slugs(BUCKET):
+        project = projects.get(slug)
+        if project is None:
+            skipped.append((slug, 'no published project with this slug'))
+            continue
+        try:
+            metadata, shortened_from = build_metadata(slug, project)
+        except ValueError as error:
+            skipped.append((slug, str(error)))
+            continue
+        if shortened_from:
+            shortened.append((slug, shortened_from, metadata['Name']))
+        with open(os.path.join(YAML_DIR, f'{slug}.yaml'), 'w', encoding='utf-8') as yaml_file:
+            yaml.dump(metadata, yaml_file, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        written += 1
+
+    for slug, title, name in shortened:
+        print(f'Shortened name for {slug}: {title!r} -> {name!r}')
+    for slug, reason in skipped:
+        print(f'WARNING: skipped {slug}: {reason}')
+    write_report(written, shortened, skipped)
+    print(f'Wrote {written} YAML files to {YAML_DIR}/ ({len(shortened)} names shortened, {len(skipped)} skipped).')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
