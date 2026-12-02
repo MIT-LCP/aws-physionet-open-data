@@ -55,3 +55,6 @@ pip-delete-this-directory.txt
 
 # yaml files
 datasets/
+
+# Report written by the metadata generator
+metadata-report.md

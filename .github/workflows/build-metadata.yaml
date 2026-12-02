@@ -113,4 +113,5 @@ jobs:
           branch: metadata-update-branch
           base: main
           title: "Metadata update from Python script"
-          body: "This PR contains generated dataset metadata validated with the AWS Open Data Registry schema and _scripts/test.sh."
+          # Written by the generator: lists shortened names and skipped datasets for review
+          body-path: metadata-report.md
