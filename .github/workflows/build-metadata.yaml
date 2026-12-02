@@ -1,7 +1,13 @@
 name: Build Metadata and Create PR
 
 on:
-  workflow_dispatch:  # Permite que o fluxo de trabalho seja acionado manualmente
+  workflow_dispatch:
+    inputs:
+      target_repository:
+        description: >-
+          Repository to open the pull request in (owner/name). Defaults to the
+          METADATA_TARGET_REPOSITORY variable, or the test repository.
+        required: false
 
 permissions:
   contents: read
@@ -10,41 +16,41 @@ concurrency:
   group: metadata-update-test
   cancel-in-progress: false
 
+env:
+  TARGET_REPOSITORY: ${{ inputs.target_repository || vars.METADATA_TARGET_REPOSITORY || 'Chrystinne/pr-metadata-generator' }}
+  # Registry commit whose validators are used. Update it deliberately, after
+  # checking that our metadata still passes.
+  REGISTRY_VALIDATORS_REF: e72ddb669461ef184f1047071e08d04e8ff16611
+
 jobs:
   run-script-and-create-pr:
     runs-on: ubuntu-latest
 
     steps:
-      # Step 1: Checkout do repositório
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
-      # Step 2: Configurar Python
       - name: Set up Python 3.12
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
-      # Step 3: Instalar dependências (se houver)
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
 
-      # Step 4: Executar o script Python
       - name: Run metadata generator script
         run: |
           python scripts/metadata-generator.py
 
-      # Step 5: Checkout do segundo repositório para criar a PR
       - name: Checkout target repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
-          repository: Chrystinne/pr-metadata-generator
+          repository: ${{ env.TARGET_REPOSITORY }}
           path: pr-repo
           ref: main
           token: ${{ secrets.MY_PERSONAL_TOKEN }}
 
-      # Step 6: Copiar a pasta datasets para o repositório de destino
       - name: Copy datasets to target repo
         run: |
           test -n "$(find datasets -maxdepth 1 -name '*.yaml' -print -quit)"
@@ -53,17 +59,17 @@ jobs:
           git -C pr-repo add -f -- datasets/*.yaml
 
       - name: Checkout AWS registry validators
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           repository: awslabs/open-data-registry
-          ref: main
+          ref: ${{ env.REGISTRY_VALIDATORS_REF }}
           path: registry-validation
           persist-credentials: false
 
       # The registry's legacy dependencies require Python older than 3.12.
       - name: Set up Python 3.11 for registry validation
         id: validation-python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -102,9 +108,8 @@ jobs:
             exit "$result"
           fi
 
-      # A action gerencia a branch, o commit, o push e o PR
       - name: Create pull request
-        uses: peter-evans/create-pull-request@v5
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.MY_PERSONAL_TOKEN }}
           path: pr-repo
