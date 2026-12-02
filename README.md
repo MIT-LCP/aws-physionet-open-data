@@ -7,6 +7,7 @@ This repository generates the metadata YAML files that describe PhysioNet's open
 - Lists the datasets in the `physionet-open` S3 bucket (`arn:aws:s3:::physionet-open/`) with boto3, without AWS credentials.
 - Fetches the latest published version of every PhysioNet project with a single PhysioNet API call.
 - Writes a YAML file per dataset with its name, description, documentation link, license, tags and S3 resource.
+- Adds a `Citation` with the citations shown on the project page (the dataset citation, the original publication when there is one, and the standard PhysioNet citation), when the PhysioNet API provides them.
 - Doesn't stop on a single dataset: names longer than the registry's 130-character limit are shortened, and datasets that can't be described are skipped. Both are listed in a report.
 
 ## Installation

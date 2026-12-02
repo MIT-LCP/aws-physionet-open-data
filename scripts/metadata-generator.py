@@ -31,6 +31,13 @@ REPORT_PATH = 'metadata-report.md'
 MIN_NAME_LENGTH = 5
 MAX_NAME_LENGTH = 130
 
+# The standard PhysioNet citation shown on every project page
+PHYSIONET_CITATION = (
+    'Pollard, T., Moody, B. E., Lehman, L., Gow, B., Fernandes, C., Xie, C., Johnson, A., Mark, R. G., & '
+    'Heldt, T. (2026). PhysioNet as a global platform for biomedical research. Nature Health. '
+    'https://doi.org/10.1038/s44360-026-00096-z. Available from: https://pmc.ncbi.nlm.nih.gov/articles/PMC13641116/'
+)
+
 # Reviewed titles that fit the registry Name limit. These names are already
 # published in the registry, so they are kept as they are.
 NAME_OVERRIDES = {
@@ -98,6 +105,27 @@ def shorten_name(name):
     return cut.rstrip(' ,;:-–') + '…'
 
 
+def build_citation(project):
+    """
+    Return the citation text shown on the project page (dataset citation,
+    original publication and the standard PhysioNet citation), or None if
+    the API doesn't provide a dataset citation or publication.
+    """
+    citation = clean_html(project.get('citation'))
+    publication = project.get('publication') or {}
+    publication_text = clean_html(' '.join(filter(None, (publication.get('citation'), publication.get('url')))))
+    if not citation and not publication_text:
+        return None
+    parts = []
+    if citation:
+        parts.append(f'When using this resource, please cite: {citation}')
+    if publication_text:
+        lead = 'Additionally' if citation else 'When using this resource'
+        parts.append(f'{lead}, please cite the original publication: {publication_text}')
+    parts.append(f'Please include the standard citation for PhysioNet: {PHYSIONET_CITATION}')
+    return ' '.join(parts)
+
+
 def build_metadata(slug, project):
     """
     Return (metadata, original title if the name was shortened, else None).
@@ -131,6 +159,9 @@ def build_metadata(slug, project):
         ],
         'ADXCategories': ['Healthcare & Life Sciences Data']
     }
+    citation = build_citation(project)
+    if citation:
+        metadata['Citation'] = citation
     shortened_from = title if slug not in NAME_OVERRIDES and name != title else None
     return metadata, shortened_from
 
